@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SRCW Final-Year Project Portal — Auth Proof of Concept</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --border: #e2e8f0;
+      --ink: #0f172a;
+      --muted: #475569;
+      --accent: #0f4c3a;
+      --ok: #15803d;
+      --err: #b91c1c;
+      --warn: #b45309;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.5;
+    }
+    .container {
+      max-width: 820px;
+      margin: 40px auto;
+      padding: 0 20px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 28px;
+    }
+    h1 {
+      margin: 0 0 6px;
+      font-size: 22px;
+      font-weight: 700;
+    }
+    .subtitle {
+      margin: 0 0 24px;
+      color: var(--muted);
+      font-size: 14px;
+    }
+    .status-box {
+      padding: 16px 18px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: #f1f5f9;
+      margin-bottom: 20px;
+    }
+    .status-label {
+      font-weight: 700;
+      font-size: 14px;
+      margin-bottom: 4px;
+    }
+    .allowed { color: var(--ok); }
+    .denied { color: var(--err); }
+    .warn { color: var(--warn); }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 16px;
+      font-size: 14px;
+    }
+    th, td {
+      text-align: left;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+    }
+    th {
+      color: var(--muted);
+      font-weight: 600;
+      width: 34%;
+    }
+    .btn {
+      display: inline-block;
+      margin-top: 16px;
+      padding: 10px 18px;
+      border: 0;
+      border-radius: 6px;
+      background: var(--accent);
+      color: #ffffff;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn:disabled { opacity: 0.6; cursor: wait; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="card">
+      <h1>SRCW Final-Year Project Monitoring Portal</h1>
+      <p class="subtitle">Section 4.1 Authentication Proof of Concept · Department of B.Sc. Computer Science</p>
+
+      <div id="statusBox" class="status-box">
+        <div id="statusHeadline" class="status-label">Checking server-verified identity...</div>
+        <div id="statusMessage"></div>
+      </div>
+
+      <table>
+        <tbody>
+          <tr><th>Verification Status</th><td id="vStatus">—</td></tr>
+          <tr><th>Test Case Match</th><td id="vHint">—</td></tr>
+          <tr><th>Verified College Email</th><td id="vEmail">—</td></tr>
+          <tr><th>Display Name</th><td id="vName">—</td></tr>
+          <tr><th>Assigned Portal Role</th><td id="vRole">—</td></tr>
+          <tr><th>Department ID</th><td id="vDept">—</td></tr>
+          <tr><th>Checked At (UTC)</th><td id="vTime">—</td></tr>
+        </tbody>
+      </table>
+
+      <button id="recheckBtn" class="btn" onclick="recheck()">Re-verify Server Identity</button>
+    </div>
+  </div>
+
+  <script>
+    const initialAuth = <?!= initialAuthJson ?>;
+
+    function renderAuthResult(res) {
+      const headline = document.getElementById('statusHeadline');
+      const message = document.getElementById('statusMessage');
+
+      headline.className = 'status-label ' + (res.allowed ? 'allowed' : (res.status === 'IDENTITY_UNAVAILABLE' ? 'warn' : 'denied'));
+      headline.textContent = res.allowed
+        ? 'ACCESS GRANTED — Server Verified Active @srcw.ac.in Account'
+        : 'ACCESS BLOCKED — ' + res.status;
+
+      message.textContent = res.message || '';
+      document.getElementById('vStatus').textContent = res.status || '—';
+      document.getElementById('vHint').textContent = res.testCodeHint || '—';
+      document.getElementById('vEmail').textContent = res.verifiedEmail || '(Not exposed by Apps Script)';
+      document.getElementById('vName').textContent = res.displayName || '—';
+      document.getElementById('vRole').textContent = res.role || '—';
+      document.getElementById('vDept').textContent = res.departmentId || '—';
+      document.getElementById('vTime').textContent = res.checkedAt || '—';
+    }
+
+    function recheck() {
+      const btn = document.getElementById('recheckBtn');
+      btn.disabled = true;
+      google.script.run
+        .withSuccessHandler(function (res) {
+          renderAuthResult(res);
+          btn.disabled = false;
+        })
+        .withFailureHandler(function (err) {
+          renderAuthResult({
+            status: 'RPC_ERROR',
+            allowed: false,
+            message: err && err.message ? err.message : 'Server call failed.'
+          });
+          btn.disabled = false;
+        })
+        .checkServerIdentity();
+    }
+
+    renderAuthResult(initialAuth);
+  </script>
+</body>
+</html>

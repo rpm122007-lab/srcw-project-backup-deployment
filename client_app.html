@@ -1,0 +1,2090 @@
+<script>
+  const state = {
+    user: null,
+    data: null,
+    tab: 'overview',
+    selectedStudentDetail: null,
+    hodFilters: {
+      facultyId: 'ALL',
+      healthStatus: 'ALL',
+      approvalStatus: 'ALL',
+      section: 'ALL',
+      missingUpdateOnly: false,
+    },
+    bulkCsv: {
+      fileName: '',
+      csvText: '',
+      autoCreateGuides: true,
+      validation: null,
+    },
+    guideSearch: '',
+    guideStatusFilter: 'ALL',
+    banner: null,
+    busy: false,
+    welcomeModalOpen: false,
+    welcomeShownForSession: false,
+    progressConfirmModal: null,
+    toastNotification: null,
+    toastTimerId: null,
+    notifiedUpdateIds: {},
+    submittingProgress: false,
+    progressSubmissionToken: '',
+    downloadingProgressPdfId: '',
+  };
+
+  function esc(val) {
+    return String(val === undefined || val === null ? '' : val)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function safeHref(url) {
+    const u = String(url || '').trim();
+    return /^https:\/\//i.test(u) ? esc(u) : '#';
+  }
+
+  function healthClass(status) {
+    if (status === 'On Track' || status === 'Approved') return 'status-ok';
+    if (status === 'Attention' || status === 'Revision required' || status === 'Submitted') return 'status-warn';
+    if (status === 'Critical' || status === 'Not ready / absent') return 'status-crit';
+    return '';
+  }
+
+  function setBanner(type, text) {
+    state.banner = { type: type, text: text };
+    render();
+  }
+
+  function callServer(fnName, args, onSuccess) {
+    state.busy = true;
+    render();
+    let runner = google.script.run
+      .withSuccessHandler(function (res) {
+        state.busy = false;
+        onSuccess(res);
+      })
+      .withFailureHandler(function (err) {
+        state.busy = false;
+        setBanner('err', err && err.message ? err.message : 'Operation failed.');
+      });
+    runner[fnName].apply(runner, args || []);
+  }
+
+  function triggerBase64Download(fileObj) {
+    if (!fileObj || !fileObj.base64Data) {
+      setBanner('err', 'PDF data was empty. Please try downloading again.');
+      return;
+    }
+    const byteChars = atob(fileObj.base64Data);
+    const byteNums = new Array(byteChars.length);
+    for (let i = 0; i < byteChars.length; i++) {
+      byteNums[i] = byteChars.charCodeAt(i);
+    }
+    const blob = new Blob([new Uint8Array(byteNums)], { type: fileObj.mimeType || 'application/octet-stream' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileObj.fileName || 'download';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function () {
+      URL.revokeObjectURL(url);
+    }, 1500);
+  }
+
+  function triggerCsvDownload(fileObj) {
+    const blob = new Blob([fileObj.csvContent || ''], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileObj.fileName || 'report.csv';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function () {
+      URL.revokeObjectURL(url);
+    }, 1500);
+  }
+
+  function renderTrendSvg(series) {
+    if (!series || series.length === 0) return '<p class="muted">No progress checkpoints available.</p>';
+    const w = 680;
+    const h = 210;
+    const padL = 42;
+    const padR = 24;
+    const padT = 18;
+    const padB = 34;
+    const innerW = w - padL - padR;
+    const innerH = h - padT - padB;
+
+    const xFor = (i) => padL + (i / Math.max(1, series.length - 1)) * innerW;
+    const yFor = (pct) => padT + innerH - (Math.max(0, Math.min(100, Number(pct))) / 100) * innerH;
+
+    const targetPts = series.map((p, i) => xFor(i).toFixed(1) + ',' + yFor(p.targetPct).toFixed(1)).join(' ');
+    const actualPts = series
+      .map((p, i) => (p.actualVerifiedPct !== null && p.actualVerifiedPct !== undefined ? { x: xFor(i), y: yFor(p.actualVerifiedPct), val: p.actualVerifiedPct } : null))
+      .filter(Boolean);
+
+    const gridLines = [0, 25, 50, 75, 100]
+      .map((pct) => {
+        const y = yFor(pct).toFixed(1);
+        return `<line x1="${padL}" y1="${y}" x2="${w - padR}" y2="${y}" stroke="#e2e8f0" stroke-width="1" />
+                <text x="${padL - 8}" y="${Number(y) + 4}" text-anchor="end" font-size="10" fill="#64748b">${pct}%</text>`;
+      })
+      .join('');
+
+    const xLabels = series
+      .map((p, i) => `<text x="${xFor(i).toFixed(1)}" y="${h - 10}" text-anchor="middle" font-size="10" fill="#64748b">${esc(p.label.slice(0, 6))}</text>`)
+      .join('');
+
+    const targetDots = series
+      .map((p, i) => `<circle cx="${xFor(i).toFixed(1)}" cy="${yFor(p.targetPct).toFixed(1)}" r="3.5" fill="#64748b" />`)
+      .join('');
+
+    const actualLine =
+      actualPts.length > 1
+        ? `<polyline fill="none" stroke="#064e3b" stroke-width="2.5" points="${actualPts.map((pt) => pt.x.toFixed(1) + ',' + pt.y.toFixed(1)).join(' ')}" />`
+        : '';
+    const actualDots = actualPts
+      .map((pt) => `<circle cx="${pt.x.toFixed(1)}" cy="${pt.y.toFixed(1)}" r="4" fill="#064e3b" />`)
+      .join('');
+
+    return `
+      <div class="chart-box">
+        <svg viewBox="0 0 ${w} ${h}" width="100%" style="max-width:${w}px; height:auto;">
+          ${gridLines}
+          ${xLabels}
+          <polyline fill="none" stroke="#94a3b8" stroke-width="2" stroke-dasharray="4 3" points="${targetPts}" />
+          ${targetDots}
+          ${actualLine}
+          ${actualDots}
+        </svg>
+        <p class="muted" style="margin-top:4px;">Dashed line: Department Target Progress (%) · Solid dark green line: Guide-Verified Actual Progress (%)</p>
+      </div>
+    `;
+  }
+
+  function renderAccessDenied(authError) {
+    return `
+      <div class="shell-loading">
+        <div class="card-panel">
+          <h1>SRCW Final-Year Project Monitoring Portal</h1>
+          <p class="muted" style="margin-bottom:16px;">Department of B.Sc. Computer Science · Academic Year 2026–2027</p>
+          <div class="banner banner-err">
+            <strong>Sign-in / Access Verification Failed (${esc(authError.code || 'DENIED')})</strong><br/>
+            ${esc(authError.message || 'Access denied. Sign in with an active registered @srcw.ac.in Google Workspace account.')}
+          </div>
+          <p class="muted" style="margin-bottom:16px;">
+            This portal uses your official Google Workspace session automatically. Do not enter a password into any portal form.
+            If you are signed into multiple Google accounts in your browser, open this URL in a clean profile or Incognito window using your <strong>@srcw.ac.in</strong> account.
+          </p>
+          <button class="btn btn-primary" onclick="bootstrapPortal()">Retry Workspace Sign-In Verification</button>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderTopBar(tabs) {
+    return `
+      <header class="topbar">
+        <div class="topbar-inner">
+          <div class="brand">SRCW Project Portal</div>
+          <nav class="nav-links">
+            ${tabs
+              .map(
+                (t) =>
+                  `<button class="nav-btn ${state.tab === t.id ? 'active' : ''}" onclick="switchTab('${t.id}')">${esc(t.label)}</button>`
+              )
+              .join('')}
+          </nav>
+          <div class="user-meta">${esc(state.user.displayName)} · ${esc(state.user.role)}</div>
+        </div>
+      </header>
+    `;
+  }
+
+  function switchTab(tabId) {
+    state.tab = tabId;
+    state.banner = null;
+    render();
+  }
+
+  function refreshCurrentDashboard() {
+    callServer('getInitialPortalState', [], function (res) {
+      if (!res.authenticated) {
+        state.user = null;
+        state.data = { authError: res.authError };
+      } else {
+        state.user = res.user;
+        state.data = res.initialData;
+      }
+      render();
+    });
+  }
+
+  // ---------------- STUDENT PORTAL ----------------
+  function renderStudentPortal() {
+    const d = state.data;
+    const tabs = [
+      { id: 'overview', label: 'Dashboard' },
+      { id: 'proposal', label: 'Project Proposal' },
+      { id: 'progress', label: 'Weekly Progress' },
+      { id: 'milestones', label: 'Milestones' },
+      { id: 'files', label: 'Files & Presentation' },
+      { id: 'reviews', label: 'Reviews & PDF' },
+    ];
+
+    let body = '';
+    if (state.tab === 'overview') {
+      const p = d.project || {};
+      const ps = d.progressSummary;
+      const dr = d.demoReadiness;
+      body = `
+        <div class="kpi-grid">
+          <div class="kpi-box"><div class="kpi-label">Verified Progress</div><div class="kpi-value">${ps.actualVerifiedPct}%</div></div>
+          <div class="kpi-box"><div class="kpi-label">Target (${esc(ps.targetLabel)})</div><div class="kpi-value">${ps.targetPct}%</div></div>
+          <div class="kpi-box"><div class="kpi-label">Variance</div><div class="kpi-value ${healthClass(ps.healthStatus)}">${ps.variance >= 0 ? '+' : ''}${ps.variance}% (${esc(ps.healthStatus)})</div></div>
+          <div class="kpi-box"><div class="kpi-label">Milestones Approved</div><div class="kpi-value">${dr.completedMilestonesCount} / ${d.milestones.length}</div></div>
+        </div>
+
+        <div class="two-col">
+          <div class="card-panel">
+            <h2>Student Profile & Guide</h2>
+            <p><strong>Name:</strong> ${esc(d.student.Student_Name)} (${esc(d.student.Register_No)})</p>
+            <p><strong>Email:</strong> ${esc(d.student.College_Email)}</p>
+            <p><strong>Programme:</strong> ${esc(d.student.Programme)} · ${esc(d.student.Year)} Sec ${esc(d.student.Section)}</p>
+            <p><strong>Assigned Guide:</strong> ${d.guide ? esc(d.guide.facultyName) + ' (' + esc(d.guide.collegeEmail) + ')' : 'Pending allotment'}</p>
+          </div>
+          <div class="card-panel">
+            <h2>Project Summary</h2>
+            <p><strong>Title:</strong> ${esc(p.Project_Title || 'Not registered yet')}</p>
+            <p><strong>Domain:</strong> ${esc(p.Domain || '—')}</p>
+            <p><strong>Proposal Status:</strong> <span class="${healthClass(p.Approval_Status)}">${esc(p.Approval_Status || 'Not started')}</span></p>
+            <p><strong>Last Update:</strong> ${d.updates.length > 0 ? 'Week ' + esc(d.updates[0].Week_No) + ' (' + esc(String(d.updates[0].Submitted_At).slice(0, 10)) + ')' : 'None yet'}</p>
+            <div class="btn-row">
+              <button class="btn btn-primary" onclick="generatePdfNow()" ${state.busy ? 'disabled' : ''}>Generate Review PDF</button>
+              <button class="btn btn-secondary" onclick="switchTab('progress')">Submit Weekly Progress</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card-panel">
+          <div class="chart-title-bar">
+            <h2>Progress Trend (Actual Verified vs Target)</h2>
+            <div class="chart-info-wrap" id="trendChartInfo">
+              <button
+                type="button"
+                class="chart-info-btn"
+                aria-label="Chart information: Progress Trend (Actual Verified vs Target)"
+                aria-describedby="trendChartTooltip"
+                aria-expanded="false"
+                onclick="toggleChartInfoTooltip(event, 'trendChartInfo')"
+              >i</button>
+              <div id="trendChartTooltip" class="chart-tooltip" role="tooltip">
+                <div class="chart-tooltip-head">
+                  <span>About This Chart</span>
+                  <button type="button" class="chart-tooltip-close" aria-label="Close chart information" onclick="closeChartInfoTooltips(event)">&times;</button>
+                </div>
+                <ul>
+                  <li><strong>What it shows:</strong> Cumulative project completion (%) compared against scheduled department target checkpoints.</li>
+                  <li><strong>Data used:</strong> Your guide-verified completion (%) from <em>Review_Master</em> (or <em>Project_Master</em> for elapsed checkpoints) plotted against the 8 fixed department target checkpoints.</li>
+                  <li><strong>Axes &amp; lines:</strong> Horizontal axis shows checkpoint dates (05 Dec to 27 Feb); vertical axis shows 0%–100% completion. Dashed gray line = Target %; solid green line = Verified Actual %.</li>
+                  <li><strong>Scope:</strong> ${esc(d.deadlines ? 'Semester checkpoints (' + (ps.trendSeries && ps.trendSeries.length ? ps.trendSeries[0].label + ' – ' + ps.trendSeries[ps.trendSeries.length - 1].label : '05 Dec 2026 – 27 Feb 2027') + ')' : '05 Dec 2026 – 27 Feb 2027')}.</li>
+                </ul>
+              </div>
+            </div>
+          </div>
+          ${renderTrendSvg(ps.trendSeries)}
+        </div>
+
+        <div class="two-col">
+          <div class="card-panel">
+            <h2>Demo Readiness Checklist (Deadline: ${esc(d.deadlines.completion)} · Demo: ${esc(d.deadlines.finalDemo)})</h2>
+            <ul>
+              <li>Application & GitHub Repository (&ge;80% verified): <strong>${dr.hasApprovedApplication ? 'Complete' : 'Pending'}</strong></li>
+              <li>Testing Evidence Uploaded: <strong>${dr.hasTestingEvidence ? 'Complete' : 'Pending'}</strong></li>
+              <li>Final Project Report Uploaded: <strong>${dr.hasFinalReport ? 'Complete' : 'Pending'}</strong></li>
+              <li>Presentation (Canva URL or PPTX): <strong>${dr.hasPresentation ? 'Complete' : 'Pending'}</strong></li>
+              <li>Guide Demo-Ready Confirmation: <strong class="${dr.guideConfirmed ? 'status-ok' : 'status-warn'}">${dr.guideConfirmed ? 'Confirmed Demo Ready' : 'Awaiting Guide'}</strong></li>
+            </ul>
+          </div>
+          <div class="card-panel">
+            <h2>Recent Notifications & Upcoming Reviews</h2>
+            ${
+              d.notifications.length === 0
+                ? '<p class="muted">No notifications sent yet.</p>'
+                : '<ul>' +
+                  d.notifications
+                    .slice(0, 5)
+                    .map((n) => `<li><strong>${esc(n.Type)}</strong> · ${esc(String(n.Sent_At).slice(0, 10))} (${esc(n.Delivery_Status)})</li>`)
+                    .join('') +
+                  '</ul>'
+            }
+          </div>
+        </div>
+      `;
+    } else if (state.tab === 'proposal') {
+      const p = d.project || {};
+      body = `
+        <div class="card-panel">
+          <div class="section-header">
+            <div>
+              <h2>Project Proposal Registration (Section 8.1)</h2>
+              <p class="muted">Current Status: <strong class="${healthClass(p.Approval_Status)}">${esc(p.Approval_Status || 'Draft')}</strong></p>
+            </div>
+          </div>
+          <form onsubmit="handleSaveProposal(event)">
+            <div class="form-grid">
+              <div class="field"><label>Project Title *</label><input id="propTitle" type="text" required value="${esc(p.Project_Title || '')}" /></div>
+              <div class="field"><label>Domain *</label><input id="propDomain" type="text" required placeholder="Web, AI/ML, IoT, Cybersecurity..." value="${esc(p.Domain || '')}" /></div>
+            </div>
+            <div class="field"><label>Problem Statement *</label><textarea id="propProblem" required>${esc(p.Problem_Statement || '')}</textarea></div>
+            <div class="field"><label>Measurable Objectives *</label><textarea id="propObjectives" required>${esc(p.Objectives || '')}</textarea></div>
+            <div class="form-grid">
+              <div class="field"><label>Existing System / Literature</label><textarea id="propExisting">${esc(p.Existing_System || '')}</textarea></div>
+              <div class="field"><label>Proposed Solution</label><textarea id="propSolution">${esc(p.Proposed_Solution || '')}</textarea></div>
+            </div>
+            <div class="form-grid">
+              <div class="field"><label>Scope & Limitations</label><textarea id="propScope">${esc(p.Scope || '')}</textarea></div>
+              <div class="field"><label>Methodology / Major Modules</label><textarea id="propMethod">${esc(p.Methodology || '')}</textarea></div>
+            </div>
+            <div class="form-grid">
+              <div class="field"><label>Technology Stack</label><input id="propTech" type="text" value="${esc(p.Tech_Stack || '')}" /></div>
+              <div class="field"><label>GitHub Repository URL (Repository Link — https://github.com/...)</label><input id="propGithub" type="url" value="${esc(p.GitHub_URL || '')}" /></div>
+            </div>
+            <div class="btn-row">
+              <button class="btn btn-primary" type="submit" onclick="window._submitProposalFlag=true" ${state.busy ? 'disabled' : ''}>Submit Proposal for Guide Approval</button>
+              <button class="btn btn-secondary" type="submit" onclick="window._submitProposalFlag=false" ${state.busy ? 'disabled' : ''}>Save Draft</button>
+            </div>
+          </form>
+        </div>
+      `;
+    } else if (state.tab === 'progress') {
+      const nextWeek = d.updates.length > 0 ? Number(d.updates[0].Week_No) + 1 : 1;
+      const todayIso = new Date().toISOString().slice(0, 10);
+      body = `
+        <div class="card-panel">
+          <h2>Submit Weekly Progress Update (Section 8.2 — Append-Only)</h2>
+          <form onsubmit="handleSubmitProgress(event)">
+            <div class="form-grid">
+              <div class="field"><label>Week Number *</label><input id="progWeek" type="number" min="1" max="20" required value="${nextWeek}" /></div>
+              <div class="field"><label>Reporting Date *</label><input id="progDate" type="date" required value="${todayIso}" /></div>
+              <div class="field"><label>Current Development Stage *</label><input id="progStage" type="text" required placeholder="Requirements / Design / Core Modules / Testing" /></div>
+              <div class="field"><label>Student Proposed Completion (%) *</label><input id="progPct" type="number" min="0" max="100" required value="${d.progressSummary.actualVerifiedPct}" /></div>
+            </div>
+            <div class="field"><label>Work Completed Since Previous Update *</label><textarea id="progWork" required></textarea></div>
+            <div class="form-grid">
+              <div class="field"><label>Modules / Features Completed or Modified</label><textarea id="progModules"></textarea></div>
+              <div class="field"><label>Plan for Next Week *</label><textarea id="progNext" required></textarea></div>
+            </div>
+            <div class="form-grid">
+              <div class="field"><label>Challenges Faced</label><textarea id="progChallenges"></textarea></div>
+              <div class="field"><label>Actions Taken to Resolve Challenges</label><textarea id="progResolution"></textarea></div>
+            </div>
+            <div class="form-grid">
+              <div class="field"><label>GitHub Repository / Commit URL (Repository Link — https://github.com/...)</label><input id="progGithub" type="url" value="${esc((d.project && d.project.GitHub_URL) || '')}" /></div>
+              <div class="field"><label>Evidence Reference (Screenshot, Commit, or Demo Link)</label><input id="progEvidence" type="text" /></div>
+            </div>
+            <div class="field"><label>AI / No-Code / Low-Code Tools Used & How</label><input id="progAiTools" type="text" placeholder="None, or specify tools and verification performed" /></div>
+            <div style="margin:10px 0 14px;">
+              <label style="display:flex;align-items:center;gap:8px;font-size:13px;">
+                <input id="progDecl" type="checkbox" required />
+                I declare that this weekly progress update and evidence accurately represent my own project work.
+              </label>
+            </div>
+            <button id="progSubmitBtn" class="btn btn-primary" type="submit" ${state.busy || state.submittingProgress ? 'disabled' : ''}>${state.submittingProgress ? 'Submitting...' : 'Submit Weekly Update'}</button>
+          </form>
+        </div>
+
+        <div class="card-panel">
+          <h2>Weekly Progress History (${d.updates.length} entries retained)</h2>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Week</th><th>Date</th><th>Stage</th><th>Work Completed</th><th class="num">Proposed %</th><th>Submitted</th><th>Report</th></tr></thead>
+              <tbody>
+                ${
+                  d.updates.length === 0
+                    ? '<tr><td colspan="7" class="muted">No weekly updates submitted yet.</td></tr>'
+                    : d.updates
+                        .map(
+                          (u) =>
+                            `<tr><td class="num">W${esc(u.Week_No)}</td><td>${esc(String(u.Reporting_Date).slice(0, 10))}</td><td>${esc(u.Stage)}</td><td>${esc(u.Work_Completed)}</td><td class="num">${esc(u.Student_Proposed_Pct)}%</td><td>${esc(String(u.Submitted_At).slice(0, 10))}</td><td><button class="btn btn-secondary" type="button" style="padding:4px 10px;font-size:12px;" onclick="downloadWeeklyProgressPdf('${esc(u.Update_ID)}')" ${state.downloadingProgressPdfId === String(u.Update_ID) ? 'disabled' : ''}>${state.downloadingProgressPdfId === String(u.Update_ID) ? 'Generating...' : 'PDF'}</button></td></tr>`
+                        )
+                        .join('')
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    } else if (state.tab === 'milestones') {
+      body = `
+        <div class="card-panel">
+          <h2>Department Milestones & Deliverables (Section 10)</h2>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>#</th><th>Deliverable</th><th>Due Date</th><th>Required Evidence</th><th>Guide Decision</th><th>Submit Evidence</th></tr></thead>
+              <tbody>
+                ${d.milestones
+                  .map(
+                    (m) => `
+                    <tr>
+                      <td class="num">${esc(m.sequenceNo)}</td>
+                      <td><strong>${esc(m.milestoneName)}</strong><br/><span class="muted">${esc(m.description)}</span></td>
+                      <td style="white-space:nowrap;">${esc(m.dueDate)}</td>
+                      <td>${esc(m.requiredEvidence)}</td>
+                      <td class="${healthClass(m.guideDecision)}">${esc(m.guideDecision)}${m.guideRemarks ? '<br/><span class="muted">' + esc(m.guideRemarks) + '</span>' : ''}</td>
+                      <td>
+                        ${
+                          m.guideDecision === 'Approved'
+                            ? '<span class="status-ok">Completed</span>'
+                            : `<div style="display:flex;gap:6px;min-width:220px;">
+                                 <input id="msEv-${esc(m.milestoneId)}" type="text" placeholder="Link / doc ref" value="${esc(m.evidenceReference)}" />
+                                 <button class="btn btn-secondary" onclick="handleSubmitMilestone('${esc(m.milestoneId)}')">Submit</button>
+                               </div>`
+                        }
+                      </td>
+                    </tr>`
+                  )
+                  .join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    } else if (state.tab === 'files') {
+      const pres = d.presentation || {};
+      body = `
+        <div class="two-col">
+          <div class="card-panel">
+            <h2>Canva Presentation, PPTX & Demo Links (Section 8.3)</h2>
+            <form onsubmit="handleSavePresentation(event)">
+              <div class="field"><label>Canva Presentation URL (Presentation Link — https://www.canva.com/... or https://canva.link/...)</label><input id="presCanva" type="url" value="${esc(pres.Canva_URL || '')}" /></div>
+              <div class="field"><label>Upload PPT / PPTX (max 15 MB)</label><input id="presPptFile" type="file" accept=".ppt,.pptx" /></div>
+              <div class="field"><label>Optional Live Application / Demo URL (Project Demo Link)</label><input id="presDemo" type="url" value="${esc(pres.Demo_URL || '')}" /></div>
+              <div class="field"><label>Optional Walkthrough Video URL (Demo Video Link)</label><input id="presVideo" type="url" value="${esc(pres.Video_URL || '')}" /></div>
+              <button class="btn btn-primary" type="submit" ${state.busy ? 'disabled' : ''}>Save Presentation Links & Version</button>
+            </form>
+          </div>
+
+          <div class="card-panel">
+            <h2>Upload Project Document / Evidence (Section 4.2 & 8.3)</h2>
+            <form onsubmit="handleUploadDocument(event)">
+              <div class="field">
+                <label>Document Category</label>
+                <select id="docType">
+                  <option value="Project Report">Project Report (PDF/DOCX)</option>
+                  <option value="SRS">SRS Document</option>
+                  <option value="Diagrams">System Diagrams</option>
+                  <option value="Test Report">Testing & Debugging Report</option>
+                  <option value="Screenshots">Screenshots / Evidence</option>
+                </select>
+              </div>
+              <div class="field"><label>Select File (PDF, DOCX, PPTX, PNG, JPG — Max 15 MB)</label><input id="docFileInput" type="file" required accept=".pdf,.docx,.pptx,.ppt,.png,.jpg,.jpeg" /></div>
+              <button class="btn btn-primary" type="submit" ${state.busy ? 'disabled' : ''}>Upload to Private Portal Storage</button>
+            </form>
+          </div>
+        </div>
+
+        <div class="card-panel">
+          <h2>Uploaded Files & Version History (${d.documents.length})</h2>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Type</th><th>File Name</th><th class="num">Version</th><th>Submitted At</th><th>Action</th></tr></thead>
+              <tbody>
+                ${
+                  d.documents.length === 0
+                    ? '<tr><td colspan="5" class="muted">No files uploaded yet.</td></tr>'
+                    : d.documents
+                        .map(
+                          (doc) =>
+                            `<tr><td>${esc(doc.Document_Type)}</td><td>${esc(doc.File_Name)}</td><td class="num">v${esc(doc.Version_No)}</td><td>${esc(String(doc.Submitted_At).slice(0, 10))}</td><td><button class="btn btn-secondary" onclick="downloadDoc('${esc(doc.Document_ID)}')">Download</button></td></tr>`
+                        )
+                        .join('')
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    } else if (state.tab === 'reviews') {
+      body = `
+        <div class="card-panel">
+          <div class="section-header">
+            <div>
+              <h2>Formal & Weekly Review History (Section 9)</h2>
+              <p class="muted">Generate a dated A4 PDF snapshot before every formal review and bring a printed copy.</p>
+            </div>
+            <button class="btn btn-primary" onclick="generatePdfNow()" ${state.busy ? 'disabled' : ''}>Generate & Download Review PDF</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Review #</th><th>Date</th><th>Status</th><th class="num">Verified %</th><th>Guide Remarks & Corrections</th><th>Next Review</th><th>PDF Snapshot</th></tr></thead>
+              <tbody>
+                ${
+                  d.reviews.length === 0
+                    ? '<tr><td colspan="7" class="muted">No review records yet. Click Generate & Download Review PDF to create your initial review snapshot.</td></tr>'
+                    : d.reviews
+                        .map(
+                          (r) => `
+                          <tr>
+                            <td class="num">R${esc(r.Review_No)}</td>
+                            <td style="white-space:nowrap;">${esc(String(r.Review_Date).slice(0, 10))}</td>
+                            <td class="${healthClass(r.Status)}">${esc(r.Status)}</td>
+                            <td class="num">${r.Verified_Progress_Pct !== '' ? esc(r.Verified_Progress_Pct) + '%' : '—'}</td>
+                            <td>
+                              <strong>Remarks:</strong> ${esc(r.Guide_Remarks || 'Pending')}<br/>
+                              <strong>Corrections:</strong> ${esc(r.Corrections || 'None')}<br/>
+                              <strong>Next Action:</strong> ${esc(r.Next_Action || '—')}
+                            </td>
+                            <td style="white-space:nowrap;">${esc(String(r.Next_Review_Date || '—').slice(0, 10))}</td>
+                            <td>
+                              ${
+                                r.Snapshot_PDF_File_ID
+                                  ? `<button class="btn btn-secondary" onclick="downloadDriveFile('${esc(d.student.Student_ID)}','${esc(r.Snapshot_PDF_File_ID)}')">Download Snapshot</button>`
+                                  : `<button class="btn btn-secondary" onclick="generatePdfNow('${esc(r.Review_ID)}')" ${state.busy ? 'disabled' : ''}>Generate PDF</button>`
+                              }
+                            </td>
+                          </tr>`
+                        )
+                        .join('')
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    }
+
+    return renderTopBar(tabs) + `<main class="container">${renderBannerHtml()}${body}</main>`;
+  }
+
+  // ---------------- FACULTY GUIDE PORTAL ----------------
+  function renderGuidePortal() {
+    const d = state.data;
+    const tabs = [
+      { id: 'overview', label: 'Allotted Students' },
+      { id: 'detail', label: 'Student Review Workspace' },
+    ];
+
+    const assignedStudents = Array.isArray(d.students) ? d.students : [];
+    const selectedBundle =
+      state.selectedStudentDetail &&
+      state.selectedStudentDetail.student &&
+      assignedStudents.some((s) => String(s.studentId) === String(state.selectedStudentDetail.student.Student_ID))
+        ? state.selectedStudentDetail
+        : null;
+
+    let body = '';
+    if (state.tab !== 'detail') {
+      const q = state.guideSearch.toLowerCase();
+      const filtered = assignedStudents.filter((s) => {
+        const matchesQuery =
+          !q ||
+          s.studentName.toLowerCase().includes(q) ||
+          s.registerNo.toLowerCase().includes(q) ||
+          s.projectTitle.toLowerCase().includes(q);
+        const matchesStatus = state.guideStatusFilter === 'ALL' || s.healthStatus === state.guideStatusFilter;
+        return matchesQuery && matchesStatus;
+      });
+
+      body = `
+        <div class="kpi-grid">
+          <div class="kpi-box"><div class="kpi-label">Allotted Students</div><div class="kpi-value">${d.kpis.allottedStudents}</div></div>
+          <div class="kpi-box"><div class="kpi-label">Updates Received (7d)</div><div class="kpi-value">${d.kpis.updatesReceived7d}</div></div>
+          <div class="kpi-box"><div class="kpi-label">Overdue Updates</div><div class="kpi-value status-warn">${d.kpis.overdueUpdates}</div></div>
+          <div class="kpi-box"><div class="kpi-label">Reviews Pending</div><div class="kpi-value">${d.kpis.reviewsPending}</div></div>
+        </div>
+
+        <div class="card-panel">
+          <div class="section-header">
+            <div>
+              <h2>Allotted Students (${filtered.length})</h2>
+              <p class="muted">Target progress at ${esc(d.kpis.targetLabel)}: ${d.kpis.targetPct}%</p>
+            </div>
+            <div class="btn-row" style="margin-top:0;">
+              <input id="guideSearchInput" type="text" placeholder="Search name, reg no, title..." style="width:220px;" value="${esc(state.guideSearch)}" oninput="handleGuideSearchInput(this.value)" />
+              <select style="width:150px;" onchange="state.guideStatusFilter=this.value;render();">
+                <option value="ALL" ${state.guideStatusFilter === 'ALL' ? 'selected' : ''}>All Health</option>
+                <option value="On Track" ${state.guideStatusFilter === 'On Track' ? 'selected' : ''}>On Track</option>
+                <option value="Attention" ${state.guideStatusFilter === 'Attention' ? 'selected' : ''}>Attention</option>
+                <option value="Critical" ${state.guideStatusFilter === 'Critical' ? 'selected' : ''}>Critical</option>
+              </select>
+              <button class="btn btn-secondary" onclick="exportGuideCsv()">Export Guide CSV</button>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Reg No</th><th>Student</th><th>Project Title</th><th>Proposal</th><th class="num">Verified %</th><th>Health</th><th>Last Update</th><th>Action</th></tr></thead>
+              <tbody>
+                ${
+                  filtered.length === 0
+                    ? `<tr><td colspan="8" class="muted">${assignedStudents.length === 0 ? 'No students have been assigned to you yet.' : 'No allotted students match the filter.'}</td></tr>`
+                    : filtered
+                        .map(
+                          (s) => `
+                          <tr>
+                            <td>${esc(s.registerNo)}</td>
+                            <td><strong>${esc(s.studentName)}</strong><br/><span class="muted">${esc(s.collegeEmail)}</span></td>
+                            <td>${esc(s.projectTitle)}</td>
+                            <td class="${healthClass(s.approvalStatus)}">${esc(s.approvalStatus)}</td>
+                            <td class="num">${s.actualVerifiedPct}%</td>
+                            <td class="${healthClass(s.healthStatus)}">${esc(s.healthStatus)} (${s.variance >= 0 ? '+' : ''}${s.variance}%)</td>
+                            <td>${esc(s.lastUpdateDate)}</td>
+                            <td><button class="btn btn-primary" onclick="openGuideStudent('${esc(s.studentId)}')">Inspect & Review</button></td>
+                          </tr>`
+                        )
+                        .join('')
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    } else if (assignedStudents.length === 0) {
+      body = `
+        <div class="card-panel">
+          <div class="section-header">
+            <div>
+              <h2>Student Review Workspace</h2>
+              <p class="muted">Inspect assigned students' project progress, milestones, uploaded evidence, and review history.</p>
+            </div>
+            <button class="btn btn-secondary" type="button" onclick="switchTab('overview')">Back to Allotted Students</button>
+          </div>
+          <div class="banner banner-info" style="margin-bottom:0;">
+            <strong>No students have been assigned to you yet.</strong><br/>
+            Once students are allotted to you by the HoD or Administrator, you can select a student here to inspect progress, verify milestones, review evidence, and record feedback.
+          </div>
+        </div>
+      `;
+    } else if (!selectedBundle) {
+      body = `
+        <div class="card-panel">
+          <div class="section-header">
+            <div>
+              <h2>Student Review Workspace</h2>
+              <p class="muted">Select one of your ${assignedStudents.length} assigned student(s) to inspect progress, milestones, evidence, and reviews.</p>
+            </div>
+            <button class="btn btn-secondary" type="button" onclick="switchTab('overview')">Back to Allotted Students</button>
+          </div>
+          <div class="field" style="max-width:460px;">
+            <label for="guideWorkspaceStudentSelect">Assigned Student</label>
+            <select id="guideWorkspaceStudentSelect" onchange="if(this.value) openGuideStudent(this.value);" ${state.busy ? 'disabled' : ''}>
+              <option value="">Select an assigned student...</option>
+              ${assignedStudents
+                .map(
+                  (s) =>
+                    `<option value="${esc(s.studentId)}">${esc(s.registerNo)} — ${esc(s.studentName)} (${esc(s.projectTitle)})</option>`
+                )
+                .join('')}
+            </select>
+          </div>
+          <p class="muted">Choose a student above or click <strong>Inspect &amp; Review</strong> from the Allotted Students list to load their workspace.</p>
+        </div>
+      `;
+    } else {
+      const b = selectedBundle;
+      const p = b.project || {};
+      const ps = b.progressSummary || { actualVerifiedPct: 0, targetPct: 0, healthStatus: 'On Track' };
+      const dr = b.demoReadiness || {};
+      const hasProject = Boolean(p && p.Project_ID);
+      const isDemoConfirmed = Boolean(dr.guideConfirmed);
+      const canToggleDemoReady = hasProject && (isDemoConfirmed || Boolean(dr.allPrerequisitesMet));
+      const missingDemoItems = [];
+      if (hasProject && !isDemoConfirmed && !dr.allPrerequisitesMet) {
+        if (!dr.hasApprovedApplication) missingDemoItems.push('GitHub URL & >=80% verified progress');
+        if (!dr.hasTestingEvidence) missingDemoItems.push('testing evidence / screenshots');
+        if (!dr.hasFinalReport) missingDemoItems.push('final project report');
+        if (!dr.hasPresentation) missingDemoItems.push('presentation (Canva URL or PPTX)');
+      }
+      const demoReadyHelpText = !hasProject
+        ? 'Student must register a project proposal before Demo Ready can be confirmed.'
+        : !isDemoConfirmed && !dr.allPrerequisitesMet
+          ? 'Demo Ready requires Section 24.4 prerequisites: ' + missingDemoItems.join(', ') + '.'
+          : '';
+      const reviews = Array.isArray(b.reviews) ? b.reviews : [];
+      const nextRevNo = reviews.length > 0 ? Number(reviews[0].Review_No) + 1 : 1;
+      const todayIso = new Date().toISOString().slice(0, 10);
+
+      body = `
+        <div class="card-panel" style="padding:16px 20px;">
+          <div class="section-header" style="margin-bottom:0;">
+            <div class="field" style="margin-bottom:0;min-width:280px;flex:1;max-width:480px;">
+              <label for="guideWorkspaceStudentSelect">Assigned Student in Review Workspace</label>
+              <select id="guideWorkspaceStudentSelect" onchange="if(this.value) openGuideStudent(this.value);" ${state.busy ? 'disabled' : ''}>
+                ${assignedStudents
+                  .map(
+                    (s) =>
+                      `<option value="${esc(s.studentId)}" ${String(s.studentId) === String(b.student.Student_ID) ? 'selected' : ''}>${esc(s.registerNo)} — ${esc(s.studentName)} (${esc(s.projectTitle)})</option>`
+                  )
+                  .join('')}
+              </select>
+            </div>
+            <button class="btn btn-secondary" type="button" onclick="switchTab('overview')">Back to Allotted Students</button>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="card-panel">
+            <h2>${esc(b.student.Student_Name)} (${esc(b.student.Register_No)})</h2>
+            <p class="muted" style="margin-bottom:10px;">${esc(b.student.Programme || '')}${b.student.Year ? ' · ' + esc(b.student.Year) : ''}${b.student.Section ? ' Sec ' + esc(b.student.Section) : ''} · ${esc(b.student.College_Email)}</p>
+            <p><strong>Project:</strong> ${esc(p.Project_Title || 'Not registered')}</p>
+            <p><strong>Domain:</strong> ${esc(p.Domain || '—')} · <strong>Proposal:</strong> <span class="${healthClass(p.Approval_Status)}">${esc(p.Approval_Status || 'Not started')}</span></p>
+            <p><strong>Verified Progress:</strong> ${esc(ps.actualVerifiedPct)}% (Target: ${esc(ps.targetPct)}% · <span class="${healthClass(ps.healthStatus)}">${esc(ps.healthStatus)}</span>)</p>
+            <p><strong>Problem:</strong> ${esc(p.Problem_Statement || '—')}</p>
+            <p><strong>Objectives:</strong> ${esc(p.Objectives || '—')}</p>
+            <p>
+              <strong>Links:</strong>
+              ${p.GitHub_URL ? `<a href="${safeHref(p.GitHub_URL)}" target="_blank" rel="noopener">GitHub</a>` : 'No GitHub'} ·
+              ${b.presentation && b.presentation.Canva_URL ? `<a href="${safeHref(b.presentation.Canva_URL)}" target="_blank" rel="noopener">Canva</a>` : 'No Canva'} ·
+              ${b.presentation && b.presentation.Demo_URL ? `<a href="${safeHref(b.presentation.Demo_URL)}" target="_blank" rel="noopener">Demo</a>` : 'No Demo'} ·
+              ${b.presentation && b.presentation.Video_URL ? `<a href="${safeHref(b.presentation.Video_URL)}" target="_blank" rel="noopener">Video</a>` : 'No Video'}
+              ${b.presentation && b.presentation.PPT_Drive_File_ID ? ` · <button class="btn btn-secondary" type="button" style="padding:2px 8px;font-size:11px;" onclick="downloadDriveFile('${esc(b.student.Student_ID)}','${esc(b.presentation.PPT_Drive_File_ID)}')">Download PPT</button>` : ''}
+            </p>
+            ${
+              p.Project_ID
+                ? `<div class="btn-row">
+                     <button class="btn btn-primary" onclick="decideProposal('${esc(b.student.Student_ID)}','Approved')">Approve Proposal</button>
+                     <button class="btn btn-secondary" onclick="decideProposal('${esc(b.student.Student_ID)}','Revision required')">Request Proposal Revision</button>
+                   </div>`
+                : ''
+            }
+          </div>
+
+          <div class="card-panel">
+            <h2>Record Formal / Weekly Guide Review (Section 9.3)</h2>
+            <form onsubmit="handleSubmitGuideReview(event, '${esc(b.student.Student_ID)}')">
+              <div class="form-grid">
+                <div class="field"><label>Review Number *</label><input id="revNo" type="number" min="1" required value="${nextRevNo}" /></div>
+                <div class="field"><label>Review Date *</label><input id="revDate" type="date" required value="${todayIso}" /></div>
+                <div class="field">
+                  <label>Decision Status *</label>
+                  <select id="revStatus">
+                    <option value="Approved">Approved</option>
+                    <option value="Reviewed">Reviewed</option>
+                    <option value="Revision required">Revision required</option>
+                    <option value="Pending">Pending</option>
+                    <option value="Not ready / absent">Not ready / absent</option>
+                  </select>
+                </div>
+                <div class="field"><label>Guide-Verified Completion (%) *</label><input id="revPct" type="number" min="0" max="100" required value="${ps.actualVerifiedPct}" /></div>
+              </div>
+              <div class="field"><label>Progress Observed & Technical Understanding</label><textarea id="revTech"></textarea></div>
+              <div class="field"><label>Strengths & Areas for Improvement</label><textarea id="revStrengths"></textarea></div>
+              <div class="field"><label>Guide Remarks *</label><textarea id="revRemarks" required></textarea></div>
+              <div class="form-grid">
+                <div class="field"><label>Corrections / Action Items</label><textarea id="revCorrections"></textarea></div>
+                <div class="field"><label>Next Week Target & Next Review Date</label><textarea id="revNextAction"></textarea><input id="revNextDate" type="date" style="margin-top:6px;" /></div>
+              </div>
+              <div class="btn-row">
+                <button class="btn btn-primary" type="submit" ${state.busy ? 'disabled' : ''}>Save Review & Notify Student/HoD</button>
+                <button
+                  class="btn btn-secondary"
+                  type="button"
+                  onclick="toggleDemoReady('${esc(b.student.Student_ID)}', ${!isDemoConfirmed})"
+                  ${!canToggleDemoReady || state.busy ? 'disabled' : ''}
+                  ${demoReadyHelpText ? `title="${esc(demoReadyHelpText)}"` : ''}
+                >
+                  ${isDemoConfirmed ? 'Revoke Demo Ready' : 'Confirm Demo Ready'}
+                </button>
+              </div>
+              ${demoReadyHelpText ? `<p class="muted" style="margin-top:8px;">${esc(demoReadyHelpText)}</p>` : ''}
+            </form>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="card-panel">
+            <h2>Milestones (${b.milestones.length})</h2>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Deliverable</th><th>Evidence</th><th>Decision</th><th>Action</th></tr></thead>
+                <tbody>
+                  ${b.milestones
+                    .map(
+                      (m) => `
+                      <tr>
+                        <td>${esc(m.milestoneName)}<br/><span class="muted">${esc(m.dueDate)}</span></td>
+                        <td>${esc(m.evidenceReference || '—')}</td>
+                        <td class="${healthClass(m.guideDecision)}">${esc(m.guideDecision)}</td>
+                        <td style="white-space:nowrap;">
+                          <button class="btn btn-secondary" onclick="decideMilestone('${esc(b.student.Student_ID)}','${esc(m.milestoneId)}','Approved')">Approve</button>
+                          <button class="btn btn-secondary" onclick="decideMilestone('${esc(b.student.Student_ID)}','${esc(m.milestoneId)}','Revision required')">Revise</button>
+                        </td>
+                      </tr>`
+                    )
+                    .join('')}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card-panel">
+            <h2>Uploaded Files & Weekly Updates</h2>
+            <h3>Documents (${b.documents.length})</h3>
+            <ul>
+              ${
+                b.documents.length === 0
+                  ? '<li class="muted">No uploaded documents.</li>'
+                  : b.documents
+                      .map((doc) => `<li>${esc(doc.Document_Type)} v${esc(doc.Version_No)} (${esc(doc.File_Name)}) — <button class="btn btn-secondary" style="padding:3px 8px;font-size:11px;" onclick="downloadDoc('${esc(doc.Document_ID)}')">Download</button></li>`)
+                      .join('')
+              }
+            </ul>
+            <h3 style="margin-top:16px;">Recent Weekly Updates (${b.updates.length})</h3>
+            <ul>
+              ${
+                b.updates.length === 0
+                  ? '<li class="muted">No updates submitted.</li>'
+                  : b.updates
+                      .slice(0, 5)
+                      .map((u) => `<li><strong>W${esc(u.Week_No)} (${esc(u.Student_Proposed_Pct)}%):</strong> ${esc(u.Work_Completed)}${u.Evidence_Reference ? '<br/><span class="muted">Evidence: ' + esc(u.Evidence_Reference) + '</span>' : ''}</li>`)
+                      .join('')
+              }
+            </ul>
+          </div>
+        </div>
+
+        <div class="card-panel">
+          <h2>Review History (${reviews.length})</h2>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Review #</th><th>Date</th><th>Status</th><th class="num">Verified %</th><th>Remarks &amp; Corrections</th><th>Next Review</th><th>PDF Snapshot</th></tr></thead>
+              <tbody>
+                ${
+                  reviews.length === 0
+                    ? '<tr><td colspan="7" class="muted">No reviews recorded yet for this student.</td></tr>'
+                    : reviews
+                        .map(
+                          (r) => `
+                          <tr>
+                            <td class="num">R${esc(r.Review_No)}</td>
+                            <td style="white-space:nowrap;">${esc(String(r.Review_Date || '').slice(0, 10))}</td>
+                            <td class="${healthClass(r.Status)}">${esc(r.Status)}</td>
+                            <td class="num">${r.Verified_Progress_Pct !== '' ? esc(r.Verified_Progress_Pct) + '%' : '—'}</td>
+                            <td>
+                              <strong>Remarks:</strong> ${esc(r.Guide_Remarks || 'Pending')}<br/>
+                              <strong>Corrections:</strong> ${esc(r.Corrections || 'None')}<br/>
+                              <strong>Next Action:</strong> ${esc(r.Next_Action || '—')}
+                            </td>
+                            <td style="white-space:nowrap;">${esc(String(r.Next_Review_Date || '—').slice(0, 10))}</td>
+                            <td>${r.Snapshot_PDF_File_ID ? `<button class="btn btn-secondary" type="button" onclick="downloadDriveFile('${esc(b.student.Student_ID)}','${esc(r.Snapshot_PDF_File_ID)}')">Download PDF</button>` : '<span class="muted">—</span>'}</td>
+                          </tr>`
+                        )
+                        .join('')
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    }
+
+    return renderTopBar(tabs) + `<main class="container">${renderBannerHtml()}${body}</main>`;
+  }
+
+  // ---------------- HoD & DEAN PORTALS ----------------
+  function renderDepartmentPortal(isDeanReadOnly) {
+    const d = state.data;
+    const tabs = isDeanReadOnly
+      ? [
+          { id: 'overview', label: 'Department Summary (Read-Only)' },
+          { id: 'students', label: 'Project Progress' },
+        ]
+      : [
+          { id: 'overview', label: 'Department Overview' },
+          { id: 'students', label: 'Projects & Allotments' },
+          { id: 'bulk-upload', label: 'Bulk Class Upload' },
+          { id: 'schedule', label: 'Milestones & Notifications' },
+        ];
+
+    let body = '';
+    if (state.tab === 'overview') {
+      const k = d.kpis;
+      body = `
+        <div class="kpi-grid">
+          <div class="kpi-box"><div class="kpi-label">Total Students</div><div class="kpi-value">${k.totalStudents}</div></div>
+          <div class="kpi-box"><div class="kpi-label">Registered Projects</div><div class="kpi-value">${k.registeredProjects}</div></div>
+          <div class="kpi-box"><div class="kpi-label">Proposal Approval Rate</div><div class="kpi-value">${k.proposalApprovalRatePct}%</div></div>
+          <div class="kpi-box"><div class="kpi-label">Proposals Pending</div><div class="kpi-value status-warn">${k.proposalsPending}</div></div>
+          <div class="kpi-box"><div class="kpi-label">Delayed (Attention / Critical)</div><div class="kpi-value status-crit">${k.attentionCount + k.criticalCount}</div></div>
+          <div class="kpi-box"><div class="kpi-label">Demo Ready</div><div class="kpi-value status-ok">${k.demoReadyCount}</div></div>
+        </div>
+
+        <div class="card-panel">
+          <div class="section-header">
+            <div>
+              <h2>Guide-Wise Summary (${esc(d.departmentName)} · ${esc(d.academicYear)})</h2>
+              <p class="muted">${isDeanReadOnly ? 'Dean Read-Only View · Authorised summary report download enabled' : 'Target at ' + esc(d.targetCheckpoint.label) + ': ' + d.targetCheckpoint.targetPct + '%'}</p>
+            </div>
+            <button class="btn btn-primary" type="button" onclick="exportDeptPdf()" ${state.busy ? 'disabled' : ''}>Download Department Report PDF</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Faculty Guide</th><th>Designation</th><th class="num">Students</th><th class="num">Avg Progress %</th><th class="num">Reviews Completed</th><th class="num">Delayed</th><th class="num">Demo Ready</th></tr></thead>
+              <tbody>
+                ${d.guideSummary
+                  .map(
+                    (g) => `
+                    <tr>
+                      <td><strong>${esc(g.facultyName)}</strong><br/><span class="muted">${esc(g.collegeEmail)}</span></td>
+                      <td>${esc(g.designation)}</td>
+                      <td class="num">${g.studentCount}</td>
+                      <td class="num">${g.avgProgressPct}%</td>
+                      <td class="num">${g.reviewsCompleted}</td>
+                      <td class="num ${g.delayedCount > 0 ? 'status-warn' : ''}">${g.delayedCount}</td>
+                      <td class="num">${g.demoReadyCount}</td>
+                    </tr>`
+                  )
+                  .join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    } else if (state.tab === 'students') {
+      body = `
+        <div class="card-panel">
+          <div class="section-header">
+            <h2>Department Projects (${d.students.length} matching filters)</h2>
+            <div class="btn-row" style="margin-top:0;">
+              <select style="width:170px;" onchange="updateDeptFilter('facultyId', this.value, ${isDeanReadOnly})">
+                <option value="ALL">All Guides</option>
+                ${d.facultyOptions.map((f) => `<option value="${esc(f.Faculty_ID)}" ${state.hodFilters.facultyId === f.Faculty_ID ? 'selected' : ''}>${esc(f.Faculty_Name)}</option>`).join('')}
+              </select>
+              <select style="width:140px;" onchange="updateDeptFilter('section', this.value, ${isDeanReadOnly})">
+                <option value="ALL">All Sections</option>
+                ${Array.from(new Set((d.classOptions || []).map((c) => c.section).filter(Boolean)))
+                  .map((sec) => `<option value="${esc(sec)}" ${state.hodFilters.section === sec ? 'selected' : ''}>Section ${esc(sec)}</option>`)
+                  .join('')}
+              </select>
+              <select style="width:140px;" onchange="updateDeptFilter('healthStatus', this.value, ${isDeanReadOnly})">
+                <option value="ALL">All Health</option>
+                <option value="On Track" ${state.hodFilters.healthStatus === 'On Track' ? 'selected' : ''}>On Track</option>
+                <option value="Attention" ${state.hodFilters.healthStatus === 'Attention' ? 'selected' : ''}>Attention</option>
+                <option value="Critical" ${state.hodFilters.healthStatus === 'Critical' ? 'selected' : ''}>Critical</option>
+              </select>
+              <button class="btn btn-secondary" type="button" onclick="exportDeptPdf()" ${state.busy ? 'disabled' : ''}>Export PDF</button>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Reg No</th><th>Student</th><th>Class</th><th>Guide</th><th>Project</th><th class="num">Progress</th><th>Health</th><th>Milestones</th><th>Demo Ready</th>${isDeanReadOnly ? '' : '<th>Reassign Guide</th>'}</tr></thead>
+              <tbody>
+                ${d.students
+                  .map(
+                    (s) => `
+                    <tr>
+                      <td>${esc(s.registerNo)}</td>
+                      <td>${esc(s.studentName)}</td>
+                      <td style="white-space:nowrap;">${esc(s.year)} ${esc(s.section)}</td>
+                      <td>${esc(s.guideName)}</td>
+                      <td>${esc(s.projectTitle)}<br/><span class="muted">${esc(s.approvalStatus)}</span></td>
+                      <td class="num">${s.actualVerifiedPct}%</td>
+                      <td class="${healthClass(s.healthStatus)}">${esc(s.healthStatus)}</td>
+                      <td class="num">${s.approvedMilestones}/${s.totalMilestones}</td>
+                      <td>${s.demoReady ? 'Yes' : 'No'}</td>
+                      ${
+                        isDeanReadOnly
+                          ? ''
+                          : `<td>
+                               <select onchange="handleReassignGuide('${esc(s.studentId)}', this.value)" style="width:165px;">
+                                 <option value="">Change guide...</option>
+                                 ${d.facultyOptions.map((f) => `<option value="${esc(f.Faculty_ID)}">${esc(f.Faculty_Name)}</option>`).join('')}
+                               </select>
+                             </td>`
+                      }
+                    </tr>`
+                  )
+                  .join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    } else if (state.tab === 'bulk-upload' && !isDeanReadOnly) {
+      body = renderBulkCsvPanel();
+    } else if (state.tab === 'schedule' && !isDeanReadOnly) {
+      body = `
+        <div class="two-col">
+          <div class="card-panel">
+            <h2>Milestone Dates Configuration (Section 10 Date Control)</h2>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Milestone</th><th>Due Date</th><th>Update</th></tr></thead>
+                <tbody>
+                  ${d.milestones
+                    .map(
+                      (m) => `
+                      <tr>
+                        <td>${esc(m.Milestone_Name)}</td>
+                        <td><input id="msDate-${esc(m.Milestone_ID)}" type="date" value="${esc(String(m.Due_Date).slice(0, 10))}" /></td>
+                        <td><button class="btn btn-secondary" onclick="handleUpdateMilestoneDate('${esc(m.Milestone_ID)}')">Save</button></td>
+                      </tr>`
+                    )
+                    .join('')}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card-panel">
+            <h2>Progress Health Thresholds (Section 24.4)</h2>
+            <div class="field"><label>On Track Minimum Variance (default -5)</label><input id="thOnTrack" type="number" value="${esc(d.thresholds.onTrackMinVariance)}" /></div>
+            <div class="field"><label>Attention Minimum Variance (default -15)</label><input id="thAttention" type="number" value="${esc(d.thresholds.attentionMinVariance)}" /></div>
+            <button class="btn btn-primary" onclick="handleUpdateThresholds()">Update Thresholds</button>
+
+            <h2 style="margin-top:24px;">Recent Notifications (${(d.recentNotifications || []).length})</h2>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Recipient</th><th>Type</th><th>Status</th><th>Resend</th></tr></thead>
+                <tbody>
+                  ${(d.recentNotifications || [])
+                    .slice(0, 12)
+                    .map(
+                      (n) => `
+                      <tr>
+                        <td>${esc(n.Recipient_Email)}</td>
+                        <td>${esc(n.Type)}</td>
+                        <td class="${n.Delivery_Status === 'SENT' ? 'status-ok' : 'status-crit'}">${esc(n.Delivery_Status)}</td>
+                        <td><button class="btn btn-secondary" onclick="handleResendNotification('${esc(n.Notification_ID)}')">Resend</button></td>
+                      </tr>`
+                    )
+                    .join('')}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    return renderTopBar(tabs) + `<main class="container">${renderBannerHtml()}${body}</main>`;
+  }
+
+  // ---------------- ADMINISTRATOR CONSOLE ----------------
+  function renderAdminPortal() {
+    const d = state.data;
+    const tabs = [
+      { id: 'overview', label: 'Users & Roles' },
+      { id: 'bulk-upload', label: 'Bulk Class Upload' },
+      { id: 'system', label: 'Triggers & Backup' },
+      { id: 'logs', label: 'Audit & Mail Logs' },
+    ];
+
+    let body = '';
+    if (state.tab === 'overview') {
+      body = `
+        <div class="card-panel">
+          <h2>Add / Update Portal User & Role (Section 3 — No Student/Guide Impersonation)</h2>
+          <form onsubmit="handleSaveAdminUser(event)">
+            <div class="form-grid">
+              <div class="field"><label>College Email (@srcw.ac.in) *</label><input id="admEmail" type="email" required placeholder="user@srcw.ac.in" /></div>
+              <div class="field"><label>Display Name *</label><input id="admName" type="text" required /></div>
+              <div class="field">
+                <label>Role *</label>
+                <select id="admRole">
+                  <option value="Student">Student</option>
+                  <option value="Faculty Guide">Faculty Guide</option>
+                  <option value="HoD">HoD</option>
+                  <option value="Dean">Dean</option>
+                  <option value="Administrator">Administrator</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>Active Status *</label>
+                <select id="admStatus">
+                  <option value="Active">Active</option>
+                  <option value="Inactive">Inactive</option>
+                </select>
+              </div>
+            </div>
+            <button class="btn btn-primary" type="submit" ${state.busy ? 'disabled' : ''}>Save User Account</button>
+          </form>
+        </div>
+
+        <div class="card-panel">
+          <h2>Registered Users (${d.users.length})</h2>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>User ID</th><th>Email</th><th>Name</th><th>Role</th><th>Dept</th><th>Status</th></tr></thead>
+              <tbody>
+                ${d.users
+                  .map(
+                    (u) => `<tr><td>${esc(u.User_ID)}</td><td>${esc(u.College_Email)}</td><td>${esc(u.Display_Name)}</td><td>${esc(u.Role)}</td><td>${esc(u.Department_ID)}</td><td class="${u.Active_Status === 'Active' ? 'status-ok' : 'status-crit'}">${esc(u.Active_Status)}</td></tr>`
+                  )
+                  .join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    } else if (state.tab === 'bulk-upload') {
+      body = renderBulkCsvPanel();
+    } else if (state.tab === 'system') {
+      body = `
+        <div class="two-col">
+          <div class="card-panel">
+            <h2>Scheduled Automated Email Triggers (Section 11)</h2>
+            <p class="muted" style="margin-bottom:14px;">Installs weekly student/guide reminders, pre-review reminders, fortnightly HoD summary, and monthly Dean summary triggers.</p>
+            <button class="btn btn-primary" onclick="callServer('installNotificationTriggers', [], () => setBanner('ok', 'Scheduled triggers installed.'))">Install / Refresh Triggers</button>
+          </div>
+          <div class="card-panel">
+            <h2>Database Backup Snapshot (Section 12.14)</h2>
+            <p class="muted" style="margin-bottom:14px;">Creates a private dated copy of the Master Google Sheet inside the private Backups Drive folder.</p>
+            <button class="btn btn-primary" onclick="callServer('createSpreadsheetBackup', [], (r) => setBanner('ok', 'Backup created: ' + r.backupName))">Create Backup Now</button>
+          </div>
+        </div>
+      `;
+    } else if (state.tab === 'logs') {
+      body = `
+        <div class="card-panel">
+          <h2>Audit Log (Latest ${d.auditLogs.length})</h2>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Timestamp</th><th>Actor</th><th>Action</th><th>Entity</th><th>Summary</th></tr></thead>
+              <tbody>
+                ${d.auditLogs.map((a) => `<tr><td style="white-space:nowrap;">${esc(String(a.Timestamp).slice(0, 19))}</td><td>${esc(a.Actor_Email)}</td><td>${esc(a.Action)}</td><td>${esc(a.Entity_Type)} (${esc(a.Entity_ID)})</td><td>${esc(a.Summary)}</td></tr>`).join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    }
+
+    return renderTopBar(tabs) + `<main class="container">${renderBannerHtml()}${body}</main>`;
+  }
+
+  function renderBannerHtml() {
+    if (!state.banner) return '';
+    return `<div class="banner ${state.banner.type === 'err' ? 'banner-err' : 'banner-ok'}">${esc(state.banner.text)}</div>`;
+  }
+
+  // ---------------- EVENT HANDLERS ----------------
+  function handleSaveProposal(e) {
+    e.preventDefault();
+    callServer(
+      'saveStudentProposal',
+      [
+        {
+          projectTitle: document.getElementById('propTitle').value,
+          domain: document.getElementById('propDomain').value,
+          problemStatement: document.getElementById('propProblem').value,
+          objectives: document.getElementById('propObjectives').value,
+          existingSystem: document.getElementById('propExisting').value,
+          proposedSolution: document.getElementById('propSolution').value,
+          scope: document.getElementById('propScope').value,
+          methodology: document.getElementById('propMethod').value,
+          techStack: document.getElementById('propTech').value,
+          githubUrl: document.getElementById('propGithub').value,
+          submitForApproval: Boolean(window._submitProposalFlag),
+        },
+      ],
+      function () {
+        setBanner('ok', 'Project proposal saved.');
+        refreshCurrentDashboard();
+      }
+    );
+  }
+
+  function generateSubmissionToken_() {
+    return 'sub_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
+  }
+
+  function showStudentToast(dedupeKey, title, message) {
+    if (!state.user || String(state.user.role || '').trim() !== 'Student') return;
+    if (!dedupeKey || state.notifiedUpdateIds[dedupeKey]) return;
+    state.notifiedUpdateIds[dedupeKey] = true;
+    if (state.toastTimerId) {
+      clearTimeout(state.toastTimerId);
+      state.toastTimerId = null;
+    }
+    state.toastNotification = {
+      dedupeKey: dedupeKey,
+      title: title,
+      message: message,
+    };
+    renderOverlays();
+    state.toastTimerId = setTimeout(function () {
+      state.toastNotification = null;
+      state.toastTimerId = null;
+      renderOverlays();
+    }, 6000);
+  }
+
+  function dismissStudentToast() {
+    if (state.toastTimerId) {
+      clearTimeout(state.toastTimerId);
+      state.toastTimerId = null;
+    }
+    state.toastNotification = null;
+    renderOverlays();
+  }
+
+  function closeWelcomeModal(targetTab) {
+    state.welcomeModalOpen = false;
+    if (targetTab) {
+      state.tab = targetTab;
+      state.banner = null;
+      render();
+    } else {
+      renderOverlays();
+    }
+  }
+
+  function closeProgressConfirmModal() {
+    state.progressConfirmModal = null;
+    renderOverlays();
+  }
+
+  function downloadWeeklyProgressPdf(updateId) {
+    if (!state.user || String(state.user.role || '').trim() !== 'Student') return;
+    if (state.downloadingProgressPdfId) return;
+    const targetId = String(updateId || (state.progressConfirmModal && state.progressConfirmModal.updateRecord && state.progressConfirmModal.updateRecord.Update_ID) || '');
+    if (!targetId) {
+      setBanner('err', 'Saved weekly progress ID is unavailable. Refresh the dashboard and try again.');
+      return;
+    }
+    state.downloadingProgressPdfId = targetId;
+    renderOverlays();
+    if (state.tab === 'progress') render();
+
+    google.script.run
+      .withSuccessHandler(function (pdfObj) {
+        state.downloadingProgressPdfId = '';
+        if (!pdfObj || typeof pdfObj !== 'object' || !pdfObj.base64Data) {
+          renderOverlays();
+          setBanner('err', 'Failed to generate weekly progress PDF.');
+          return;
+        }
+        triggerBase64Download(pdfObj);
+        if (state.progressConfirmModal && state.progressConfirmModal.open) {
+          state.progressConfirmModal.lastPdfName = pdfObj.fileName || '';
+        }
+        renderOverlays();
+        if (state.tab === 'progress') render();
+      })
+      .withFailureHandler(function (err) {
+        state.downloadingProgressPdfId = '';
+        renderOverlays();
+        if (state.tab === 'progress') render();
+        setBanner('err', err && err.message ? err.message : 'Unable to generate Weekly Progress Report PDF.');
+      })
+      .generateOwnWeeklyProgressPdf(targetId);
+  }
+
+  function handleSubmitProgress(e) {
+    e.preventDefault();
+    if (state.submittingProgress || state.busy) return;
+    if (typeof google === 'undefined' || !google.script || !google.script.run) {
+      setBanner('err', 'Google Apps Script client runtime is unavailable.');
+      return;
+    }
+
+    if (!state.progressSubmissionToken) {
+      state.progressSubmissionToken = generateSubmissionToken_();
+    }
+
+    const submitBtn = document.getElementById('progSubmitBtn');
+    state.submittingProgress = true;
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = 'Submitting...';
+    }
+
+    const payload = {
+      weekNo: document.getElementById('progWeek').value,
+      reportingDate: document.getElementById('progDate').value,
+      stage: document.getElementById('progStage').value,
+      studentProposedPct: document.getElementById('progPct').value,
+      workCompleted: document.getElementById('progWork').value,
+      modulesCompleted: document.getElementById('progModules').value,
+      nextPlan: document.getElementById('progNext').value,
+      challenges: document.getElementById('progChallenges').value,
+      resolution: document.getElementById('progResolution').value,
+      githubUrl: document.getElementById('progGithub').value,
+      evidenceReference: document.getElementById('progEvidence').value,
+      aiToolsUsed: document.getElementById('progAiTools').value,
+      declarationAccepted: document.getElementById('progDecl').checked,
+      submissionToken: state.progressSubmissionToken,
+    };
+
+    google.script.run
+      .withSuccessHandler(function (savedUpdate) {
+        state.submittingProgress = false;
+        if (!savedUpdate || typeof savedUpdate !== 'object' || !savedUpdate.Update_ID) {
+          if (submitBtn) {
+            submitBtn.disabled = false;
+            submitBtn.textContent = 'Submit Weekly Update';
+          }
+          setBanner('err', 'Server did not confirm the weekly progress save. Please retry.');
+          return;
+        }
+
+        state.progressSubmissionToken = '';
+        const projectTitle =
+          state.data && state.data.project && state.data.project.Project_Title
+            ? state.data.project.Project_Title
+            : 'Not registered yet';
+
+        state.progressConfirmModal = {
+          open: true,
+          updateRecord: savedUpdate,
+          projectTitle: projectTitle,
+          lastPdfName: '',
+        };
+
+        showStudentToast(
+          savedUpdate.Update_ID,
+          'Weekly Progress Saved',
+          'Week ' + savedUpdate.Week_No + ' progress saved and your Faculty Guide has been notified.'
+        );
+        state.banner = { type: 'ok', text: 'Weekly progress submitted and your assigned guide has been notified.' };
+        renderOverlays();
+
+        // Refresh student dashboard bundle silently so history and metrics stay current
+        google.script.run
+          .withSuccessHandler(function (freshBundle) {
+            if (freshBundle && typeof freshBundle === 'object') {
+              state.data = freshBundle;
+            }
+            render();
+          })
+          .withFailureHandler(function () {
+            render();
+          })
+          .getStudentDashboard();
+      })
+      .withFailureHandler(function (err) {
+        state.submittingProgress = false;
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = 'Submit Weekly Update';
+        }
+        // Keep form values intact on error and never display success popup/toast
+        const msg = err && err.message ? err.message : 'Weekly progress submission failed.';
+        let existingBanner = document.querySelector('#portalRoot main.container > .banner');
+        if (!existingBanner) {
+          const container = document.querySelector('#portalRoot main.container');
+          if (container) {
+            existingBanner = document.createElement('div');
+            container.insertBefore(existingBanner, container.firstChild);
+          }
+        }
+        if (existingBanner) {
+          existingBanner.className = 'banner banner-err';
+          existingBanner.textContent = msg;
+        } else {
+          setBanner('err', msg);
+        }
+      })
+      .submitWeeklyProgress(payload);
+  }
+
+  function handleSubmitMilestone(milestoneId) {
+    const ev = document.getElementById('msEv-' + milestoneId).value;
+    callServer('submitStudentMilestone', [{ milestoneId: milestoneId, evidenceReference: ev }], function () {
+      setBanner('ok', 'Milestone evidence submitted.');
+      refreshCurrentDashboard();
+    });
+  }
+
+  function readFileAsBase64(file, callback) {
+    const reader = new FileReader();
+    reader.onload = function () {
+      const result = String(reader.result || '');
+      const base64 = result.indexOf(',') !== -1 ? result.split(',')[1] : result;
+      callback(base64);
+    };
+    reader.readAsDataURL(file);
+  }
+
+  function handleUploadDocument(e) {
+    e.preventDefault();
+    const fileInput = document.getElementById('docFileInput');
+    const file = fileInput.files && fileInput.files[0];
+    if (!file) return;
+    if (file.size > 15 * 1024 * 1024) {
+      setBanner('err', 'File exceeds 15 MB limit.');
+      return;
+    }
+    readFileAsBase64(file, function (base64) {
+      callServer(
+        'uploadStudentDocument',
+        [
+          {
+            documentType: document.getElementById('docType').value,
+            fileName: file.name,
+            mimeType: file.type,
+            base64Data: base64,
+          },
+        ],
+        function () {
+          setBanner('ok', 'File uploaded securely.');
+          refreshCurrentDashboard();
+        }
+      );
+    });
+  }
+
+  function handleSavePresentation(e) {
+    e.preventDefault();
+    const pptInput = document.getElementById('presPptFile');
+    const file = pptInput.files && pptInput.files[0];
+    const sendPres = function (pptData) {
+      callServer(
+        'savePresentationSubmission',
+        [
+          {
+            canvaUrl: document.getElementById('presCanva').value,
+            demoUrl: document.getElementById('presDemo').value,
+            videoUrl: document.getElementById('presVideo').value,
+            pptFileName: file ? file.name : '',
+            pptMimeType: file ? file.type : '',
+            pptBase64Data: pptData || '',
+          },
+        ],
+        function () {
+          setBanner('ok', 'Presentation links and version saved.');
+          refreshCurrentDashboard();
+        }
+      );
+    };
+
+    if (file) {
+      if (file.size > 15 * 1024 * 1024) {
+        setBanner('err', 'PPT/PPTX exceeds 15 MB limit.');
+        return;
+      }
+      readFileAsBase64(file, sendPres);
+    } else {
+      sendPres('');
+    }
+  }
+
+  function generatePdfNow(reviewIdOpt) {
+    if (state.busy) return;
+    callServer('generateOwnReviewPdf', [reviewIdOpt || null], function (pdfObj) {
+      triggerBase64Download(pdfObj);
+      setBanner('ok', 'Review PDF snapshot generated: ' + pdfObj.reportId);
+      refreshCurrentDashboard();
+    });
+  }
+
+  function downloadDoc(docId) {
+    callServer('downloadAuthorizedFile', [docId], triggerBase64Download);
+  }
+
+  function downloadDriveFile(studentId, driveFileId) {
+    callServer('downloadAuthorizedDriveFileForStudent', [studentId, driveFileId], triggerBase64Download);
+  }
+
+  function openGuideStudent(studentId) {
+    callServer('getAllottedStudentDetail', [studentId], function (bundle) {
+      state.selectedStudentDetail = bundle;
+      state.tab = 'detail';
+      render();
+    });
+  }
+
+  function decideProposal(studentId, decision) {
+    callServer('decideStudentProposal', [studentId, decision, ''], function () {
+      setBanner('ok', 'Proposal marked ' + decision);
+      openGuideStudent(studentId);
+    });
+  }
+
+  function decideMilestone(studentId, milestoneId, decision) {
+    callServer('decideStudentMilestone', [studentId, milestoneId, decision, ''], function () {
+      setBanner('ok', 'Milestone marked ' + decision);
+      openGuideStudent(studentId);
+    });
+  }
+
+  function handleSubmitGuideReview(e, studentId) {
+    e.preventDefault();
+    callServer(
+      'submitGuideReview',
+      [
+        {
+          studentId: studentId,
+          reviewNo: document.getElementById('revNo').value,
+          reviewDate: document.getElementById('revDate').value,
+          status: document.getElementById('revStatus').value,
+          verifiedProgressPct: document.getElementById('revPct').value,
+          technicalUnderstanding: document.getElementById('revTech').value,
+          strengths: document.getElementById('revStrengths').value,
+          guideRemarks: document.getElementById('revRemarks').value,
+          corrections: document.getElementById('revCorrections').value,
+          nextAction: document.getElementById('revNextAction').value,
+          nextReviewDate: document.getElementById('revNextDate').value,
+        },
+      ],
+      function () {
+        setBanner('ok', 'Review saved and notifications dispatched.');
+        openGuideStudent(studentId);
+      }
+    );
+  }
+
+  function toggleDemoReady(studentId, nextVal) {
+    callServer('setProjectDemoReady', [studentId, nextVal], function () {
+      setBanner('ok', 'Demo readiness updated.');
+      openGuideStudent(studentId);
+    });
+  }
+
+  function exportGuideCsv() {
+    callServer('exportGuideProgressCsv', [], triggerCsvDownload);
+  }
+
+  function updateDeptFilter(key, val, isDean) {
+    state.hodFilters[key] = val;
+    callServer(isDean ? 'getDeanDashboard' : 'getHodDashboard', [state.hodFilters], function (res) {
+      state.data = res;
+      render();
+    });
+  }
+
+  function exportDeptPdf() {
+    if (state.busy) return;
+    callServer('exportDepartmentReportPdf', [state.hodFilters], function (pdfObj) {
+      if (!pdfObj || !pdfObj.base64Data) {
+        setBanner('err', 'PDF data was empty. Please try downloading again.');
+        return;
+      }
+      triggerBase64Download(pdfObj);
+      setBanner('ok', 'Department report PDF downloaded: ' + (pdfObj.fileName || 'report.pdf'));
+    });
+  }
+
+  function handleReassignGuide(studentId, facultyId) {
+    if (!facultyId) return;
+    callServer('reassignStudentGuide', [studentId, facultyId], function () {
+      setBanner('ok', 'Guide allotment updated (history retained).');
+      refreshCurrentDashboard();
+    });
+  }
+
+  function handleUpdateMilestoneDate(msId) {
+    const newDate = document.getElementById('msDate-' + msId).value;
+    callServer('updateMilestoneDueDate', [msId, newDate], function () {
+      setBanner('ok', 'Milestone date updated.');
+      refreshCurrentDashboard();
+    });
+  }
+
+  function handleUpdateThresholds() {
+    const onTrack = document.getElementById('thOnTrack').value;
+    const attention = document.getElementById('thAttention').value;
+    callServer('updateProgressThresholds', [onTrack, attention], function () {
+      setBanner('ok', 'Progress thresholds updated.');
+      refreshCurrentDashboard();
+    });
+  }
+
+  function handleResendNotification(ntfId) {
+    callServer('manualResendNotification', [ntfId], function () {
+      setBanner('ok', 'Manual resend attempt logged.');
+      refreshCurrentDashboard();
+    });
+  }
+
+  function handleSaveAdminUser(e) {
+    e.preventDefault();
+    callServer(
+      'saveUserAccount',
+      [
+        {
+          collegeEmail: document.getElementById('admEmail').value,
+          displayName: document.getElementById('admName').value,
+          role: document.getElementById('admRole').value,
+          activeStatus: document.getElementById('admStatus').value,
+        },
+      ],
+      function () {
+        setBanner('ok', 'User account saved.');
+        refreshCurrentDashboard();
+      }
+    );
+  }
+
+  function renderBulkCsvPanel() {
+    const b = state.bulkCsv;
+    const v = b.validation;
+    return `
+      <div class="card-panel">
+        <div class="section-header">
+          <div>
+            <h2>Bulk Upload Class Student & Guide-Allotment Dataset (CSV)</h2>
+            <p class="muted">Upload an authorised CSV exported from Excel (Section 12.2). Validates register numbers, @srcw.ac.in emails, class Programme/Year/Section, and guide mappings before importing.</p>
+          </div>
+          <button class="btn btn-secondary" type="button" onclick="downloadCsvTemplate()">Download CSV Template</button>
+        </div>
+
+        <div class="form-grid">
+          <div class="field">
+            <label>Select Class Student CSV File (.csv, max 2 MB)</label>
+            <input type="file" accept=".csv,text/csv" onchange="handleBulkCsvFileSelect(event)" />
+            ${b.fileName ? `<span class="muted">Loaded: ${esc(b.fileName)}</span>` : ''}
+          </div>
+          <div class="field" style="justify-content:center;">
+            <label style="display:flex;align-items:center;gap:8px;font-weight:500;color:var(--ink);">
+              <input type="checkbox" ${b.autoCreateGuides ? 'checked' : ''} onchange="state.bulkCsv.autoCreateGuides=this.checked;state.bulkCsv.validation=null;render();" />
+              Auto-create new Faculty Guides if Guide_Email + Guide_Name are in the CSV
+            </label>
+          </div>
+        </div>
+
+        <div class="btn-row">
+          <button class="btn btn-secondary" type="button" onclick="handleValidateBulkCsv()" ${!b.csvText || state.busy ? 'disabled' : ''}>Validate CSV (Dry Run)</button>
+          <button class="btn btn-primary" type="button" onclick="handleCommitBulkCsv()" ${!(v && v.valid && v.errorCount === 0) || state.busy ? 'disabled' : ''}>Confirm & Import Validated Dataset</button>
+        </div>
+      </div>
+
+      ${
+        v
+          ? `
+        <div class="kpi-grid">
+          <div class="kpi-box"><div class="kpi-label">Total Rows</div><div class="kpi-value">${v.totalRows}</div></div>
+          <div class="kpi-box"><div class="kpi-label">New Students</div><div class="kpi-value status-ok">${v.summary.studentsToCreate}</div></div>
+          <div class="kpi-box"><div class="kpi-label">Updates</div><div class="kpi-value">${v.summary.studentsToUpdate}</div></div>
+          <div class="kpi-box"><div class="kpi-label">Guide Allotments</div><div class="kpi-value">${v.summary.allotmentsToUpdate}</div></div>
+          <div class="kpi-box"><div class="kpi-label">Errors Found</div><div class="kpi-value ${v.errorCount > 0 ? 'status-crit' : 'status-ok'}">${v.errorCount}</div></div>
+        </div>
+
+        ${
+          v.errors.length > 0
+            ? `<div class="card-panel">
+                 <h2 class="status-crit">Validation Errors (Fix Before Import)</h2>
+                 <div class="table-wrap">
+                   <table>
+                     <thead><tr><th>CSV Row</th><th>Register No</th><th>Email</th><th>Issue</th></tr></thead>
+                     <tbody>
+                       ${v.errors.map((er) => `<tr><td class="num">${er.rowNo}</td><td>${esc(er.registerNo)}</td><td>${esc(er.collegeEmail)}</td><td class="status-crit">${esc(er.message)}</td></tr>`).join('')}
+                     </tbody>
+                   </table>
+                 </div>
+               </div>`
+            : ''
+        }
+
+        <div class="card-panel">
+          <h2>Validated Row Preview (${v.rowsPreview.length} shown)</h2>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Row</th><th>Action</th><th>Reg No</th><th>Student Name</th><th>College Email</th><th>Class</th><th>Guide Email</th><th>Status</th></tr></thead>
+              <tbody>
+                ${
+                  v.rowsPreview.length === 0
+                    ? '<tr><td colspan="8" class="muted">No valid rows to preview.</td></tr>'
+                    : v.rowsPreview
+                        .map(
+                          (r) =>
+                            `<tr><td class="num">${r.rowNo}</td><td>${esc(r.action)}</td><td>${esc(r.registerNo)}</td><td>${esc(r.studentName)}</td><td>${esc(r.collegeEmail)}</td><td>${esc(r.programme)} · ${esc(r.year)} ${esc(r.section)}</td><td>${esc(r.guideEmail || 'Unassigned')}</td><td>${esc(r.activeStatus)}</td></tr>`
+                        )
+                        .join('')
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `
+          : ''
+      }
+    `;
+  }
+
+  function downloadCsvTemplate() {
+    callServer('downloadBulkStudentCsvTemplate', [], triggerCsvDownload);
+  }
+
+  function handleBulkCsvFileSelect(e) {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    if (file.size > 2 * 1024 * 1024) {
+      setBanner('err', 'CSV file exceeds 2 MB limit.');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = function () {
+      state.bulkCsv.fileName = file.name;
+      state.bulkCsv.csvText = String(reader.result || '');
+      state.bulkCsv.validation = null;
+      state.banner = null;
+      render();
+    };
+    reader.readAsText(file);
+  }
+
+  function handleValidateBulkCsv() {
+    callServer(
+      'previewBulkStudentCsvUpload',
+      [state.bulkCsv.csvText, { autoCreateGuides: state.bulkCsv.autoCreateGuides }],
+      function (res) {
+        state.bulkCsv.validation = res;
+        if (res.valid) {
+          setBanner('ok', 'Validation passed for ' + res.validRowsCount + ' student row(s). Click Confirm & Import to save.');
+        } else {
+          setBanner('err', 'Validation found ' + res.errorCount + ' error(s). Please fix your CSV before importing.');
+        }
+      }
+    );
+  }
+
+  function handleCommitBulkCsv() {
+    callServer(
+      'commitBulkStudentCsvUpload',
+      [state.bulkCsv.csvText, { autoCreateGuides: state.bulkCsv.autoCreateGuides }],
+      function (summary) {
+        state.bulkCsv.csvText = '';
+        state.bulkCsv.fileName = '';
+        state.bulkCsv.validation = null;
+        setBanner(
+          'ok',
+          'Bulk import complete: ' +
+            summary.studentsToCreate +
+            ' created, ' +
+            summary.studentsToUpdate +
+            ' updated, ' +
+            summary.allotmentsToUpdate +
+            ' guide allotments saved.'
+        );
+        refreshCurrentDashboard();
+      }
+    );
+  }
+
+  function render() {
+    const root = document.getElementById('portalRoot');
+    if (!root) return;
+
+    if (!state.user) {
+      const authError = (state.data && state.data.authError) || {
+        code: 'SESSION_UNAVAILABLE',
+        message: 'Session verification did not return user account details.',
+      };
+      root.innerHTML = renderAccessDenied(authError);
+      return;
+    }
+
+    const role = String(state.user.role || '').trim();
+    if (!state.data || typeof state.data !== 'object') {
+      root.innerHTML = renderAccessDenied({
+        code: 'MISSING_DASHBOARD_DATA',
+        message:
+          'Authenticated as "' +
+          (role || 'Unknown') +
+          '", but the dashboard data returned by the server was missing or invalid.',
+      });
+      return;
+    }
+
+    try {
+      if (role === 'Student') {
+        root.innerHTML = renderStudentPortal();
+      } else if (role === 'Faculty Guide') {
+        root.innerHTML = renderGuidePortal();
+      } else if (role === 'HoD') {
+        root.innerHTML = renderDepartmentPortal(false);
+      } else if (role === 'Dean') {
+        root.innerHTML = renderDepartmentPortal(true);
+      } else if (role === 'Administrator') {
+        root.innerHTML = renderAdminPortal();
+      } else {
+        root.innerHTML = renderAccessDenied({
+          code: 'UNRECOGNIZED_ROLE',
+          message:
+            'Unrecognized portal role "' +
+            (role || 'None') +
+            '". Contact the portal administrator to verify your User_Master role assignment.',
+        });
+      }
+    } catch (err) {
+      root.innerHTML = renderAccessDenied({
+        code: 'CLIENT_RENDER_ERROR',
+        message:
+          err && err.message
+            ? 'Unable to render ' + role + ' dashboard: ' + err.message
+            : 'Unable to render portal dashboard.',
+      });
+    }
+    renderOverlays();
+  }
+
+  function ensureOverlayRoot_() {
+    let overlay = document.getElementById('portalOverlayRoot');
+    if (!overlay) {
+      overlay = document.createElement('div');
+      overlay.id = 'portalOverlayRoot';
+      document.body.appendChild(overlay);
+    }
+    return overlay;
+  }
+
+  function renderOverlays() {
+    const overlay = ensureOverlayRoot_();
+    if (!state.user || String(state.user.role || '').trim() !== 'Student') {
+      overlay.innerHTML = '';
+      return;
+    }
+
+    let modalHtml = '';
+    if (state.progressConfirmModal && state.progressConfirmModal.open && state.progressConfirmModal.updateRecord) {
+      const rec = state.progressConfirmModal.updateRecord;
+      const isDownloading = state.downloadingProgressPdfId === String(rec.Update_ID);
+      const submittedDisplay = esc(String(rec.Submitted_At || '').slice(0, 10) || String(rec.Reporting_Date || '').slice(0, 10));
+      modalHtml = `
+        <div class="portal-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="progConfirmTitle">
+          <div class="portal-modal">
+            <div class="portal-modal-header">
+              <div>
+                <h2 id="progConfirmTitle">Weekly Progress Confirmed</h2>
+                <p class="muted">Saved to Progress_Updates (${esc(rec.Update_ID)})</p>
+              </div>
+              <button type="button" class="portal-modal-close" aria-label="Close confirmation" onclick="closeProgressConfirmModal()">&times;</button>
+            </div>
+            <div class="portal-modal-body">
+              <p class="status-ok" style="margin-top:0;">Your weekly progress has been submitted successfully!</p>
+              <div class="portal-summary-box">
+                <p><strong>Project Title:</strong> ${esc(state.progressConfirmModal.projectTitle || 'Not registered yet')}</p>
+                <p><strong>Reporting Week:</strong> Week ${esc(rec.Week_No)} (${esc(String(rec.Reporting_Date || '').slice(0, 10))})</p>
+                <p><strong>Submission Date:</strong> ${submittedDisplay}</p>
+                <p><strong>Stage & Proposed Completion:</strong> ${esc(rec.Stage)} · ${esc(rec.Student_Proposed_Pct)}%</p>
+              </div>
+              ${
+                state.progressConfirmModal.lastPdfName
+                  ? `<p class="status-ok" style="margin:12px 0 0;font-size:13px;">Downloaded: ${esc(state.progressConfirmModal.lastPdfName)}</p>`
+                  : ''
+              }
+            </div>
+            <div class="portal-modal-actions">
+              <button type="button" class="btn btn-secondary" onclick="closeProgressConfirmModal()">Close</button>
+              <button type="button" class="btn btn-primary" onclick="downloadWeeklyProgressPdf('${esc(rec.Update_ID)}')" ${isDownloading ? 'disabled' : ''}>
+                ${isDownloading ? 'Generating Progress Report (PDF)...' : 'Download Progress Report (PDF)'}
+              </button>
+            </div>
+          </div>
+        </div>
+      `;
+    } else if (state.welcomeModalOpen) {
+      const stu = (state.data && state.data.student) || {};
+      const studentName = stu.Student_Name || state.user.displayName || 'Student';
+      const updates = (state.data && Array.isArray(state.data.updates) && state.data.updates) || [];
+      const latestWeekText =
+        updates.length > 0
+          ? 'Latest recorded update: Week ' + esc(updates[0].Week_No) + ' (' + esc(String(updates[0].Reporting_Date || '').slice(0, 10)) + ').'
+          : 'You have not submitted a weekly progress update yet.';
+      modalHtml = `
+        <div class="portal-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="welcomeModalTitle">
+          <div class="portal-modal">
+            <div class="portal-modal-header">
+              <div>
+                <h2 id="welcomeModalTitle">Welcome, ${esc(studentName)}!</h2>
+                <p class="muted">${esc(stu.Register_No ? stu.Register_No + ' · ' : '')}SRCW Final-Year Project Monitoring Portal</p>
+              </div>
+              <button type="button" class="portal-modal-close" aria-label="Close welcome popup" onclick="closeWelcomeModal()">&times;</button>
+            </div>
+            <div class="portal-modal-body">
+              <p style="margin-top:0;">Your official @srcw.ac.in session is verified and your project dashboard is ready.</p>
+              <div class="portal-summary-box">
+                <p><strong>Weekly Reminder:</strong> Please remember to submit your weekly project progress update and evidence in the <strong>Weekly Progress</strong> tab before your Saturday review.</p>
+                <p class="muted" style="margin-top:6px;">${latestWeekText}</p>
+              </div>
+            </div>
+            <div class="portal-modal-actions">
+              <button type="button" class="btn btn-secondary" onclick="closeWelcomeModal()">Continue to Dashboard</button>
+              <button type="button" class="btn btn-primary" onclick="closeWelcomeModal('progress')">Go to Weekly Progress</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    let toastHtml = '';
+    if (state.toastNotification) {
+      toastHtml = `
+        <div class="portal-toast-wrap" role="status" aria-live="polite">
+          <div class="portal-toast">
+            <div>
+              <div class="portal-toast-title">${esc(state.toastNotification.title)}</div>
+              <div>${esc(state.toastNotification.message)}</div>
+            </div>
+            <button type="button" class="portal-modal-close" aria-label="Dismiss notification" onclick="dismissStudentToast()">&times;</button>
+          </div>
+        </div>
+      `;
+    }
+
+    overlay.innerHTML = modalHtml + toastHtml;
+  }
+
+  function toggleChartInfoTooltip(event, wrapId) {
+    if (event) event.stopPropagation();
+    const wrap = document.getElementById(wrapId);
+    if (!wrap) return;
+    const btn = wrap.querySelector('.chart-info-btn');
+    const wasOpen = wrap.classList.contains('is-open');
+    closeChartInfoTooltips();
+    if (!wasOpen) {
+      wrap.removeAttribute('data-dismissed');
+      wrap.classList.add('is-open');
+      if (btn) btn.setAttribute('aria-expanded', 'true');
+    } else {
+      wrap.setAttribute('data-dismissed', 'true');
+      if (btn) btn.blur();
+    }
+  }
+
+  function closeChartInfoTooltips(event) {
+    if (event) event.stopPropagation();
+    const wraps = document.querySelectorAll('.chart-info-wrap');
+    wraps.forEach(function (w) {
+      w.classList.remove('is-open');
+      w.setAttribute('data-dismissed', 'true');
+      const b = w.querySelector('.chart-info-btn');
+      if (b) {
+        b.setAttribute('aria-expanded', 'false');
+        if (event) b.blur();
+      }
+    });
+  }
+
+  document.addEventListener('pointerover', function (e) {
+    const wrap = e.target && e.target.closest ? e.target.closest('.chart-info-wrap') : null;
+    if (wrap && !wrap.classList.contains('is-open')) {
+      wrap.removeAttribute('data-dismissed');
+    }
+  });
+
+  document.addEventListener('focusin', function (e) {
+    const wrap = e.target && e.target.closest ? e.target.closest('.chart-info-wrap') : null;
+    if (wrap) {
+      wrap.removeAttribute('data-dismissed');
+      const btn = wrap.querySelector('.chart-info-btn');
+      if (btn) btn.setAttribute('aria-expanded', 'true');
+    }
+  });
+
+  document.addEventListener('focusout', function (e) {
+    const wrap = e.target && e.target.closest ? e.target.closest('.chart-info-wrap') : null;
+    if (wrap && !wrap.contains(e.relatedTarget)) {
+      wrap.classList.remove('is-open');
+      wrap.removeAttribute('data-dismissed');
+      const btn = wrap.querySelector('.chart-info-btn');
+      if (btn) btn.setAttribute('aria-expanded', 'false');
+    }
+  });
+
+  document.addEventListener('click', function (e) {
+    if (!e.target || !e.target.closest || !e.target.closest('.chart-info-wrap')) {
+      closeChartInfoTooltips();
+    }
+  });
+
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape') {
+      closeChartInfoTooltips(e);
+    }
+  });
+
+  function handleGuideSearchInput(val) {
+    state.guideSearch = val;
+    render();
+    const el = document.getElementById('guideSearchInput');
+    if (el) {
+      el.focus();
+      el.setSelectionRange(val.length, val.length);
+    }
+  }
+
+  function bootstrapPortal() {
+    if (typeof google === 'undefined' || !google.script || !google.script.run) {
+      state.user = null;
+      state.data = {
+        authError: {
+          code: 'CLIENT_RUNTIME_UNAVAILABLE',
+          message: 'Google Apps Script client runtime is unavailable. Open this portal using the deployed Web App URL.',
+        },
+      };
+      render();
+      return;
+    }
+    google.script.run
+      .withSuccessHandler(function (res) {
+        try {
+          if (!res || typeof res !== 'object') {
+            state.user = null;
+            state.data = {
+              authError: {
+                code: 'EMPTY_SERVER_RESPONSE',
+                message:
+                  'The server completed without returning session data. Confirm your @srcw.ac.in session and Web App deployment settings, then retry.',
+              },
+            };
+          } else if (!res.authenticated) {
+            state.user = null;
+            state.data = {
+              authError: res.authError || {
+                code: 'ACCESS_DENIED',
+                message: 'Access denied. Sign in with an active registered @srcw.ac.in account.',
+              },
+            };
+          } else if (!res.user || typeof res.user !== 'object') {
+            state.user = null;
+            state.data = {
+              authError: {
+                code: 'INVALID_USER_PAYLOAD',
+                message: 'Authenticated session returned an invalid user profile.',
+              },
+            };
+          } else {
+            state.user = res.user;
+            state.data = res.initialData;
+            if (
+              !state.welcomeShownForSession &&
+              String(res.user.role || '').trim() === 'Student' &&
+              res.initialData &&
+              typeof res.initialData === 'object'
+            ) {
+              state.welcomeShownForSession = true;
+              state.welcomeModalOpen = true;
+            }
+          }
+          render();
+        } catch (err) {
+          state.user = null;
+          state.data = {
+            authError: {
+              code: 'BOOTSTRAP_CALLBACK_ERROR',
+              message: err && err.message ? err.message : 'Unexpected error while processing login state.',
+            },
+          };
+          render();
+        }
+      })
+      .withFailureHandler(function (err) {
+        state.user = null;
+        state.data = {
+          authError: {
+            code: 'BOOTSTRAP_ERROR',
+            message: err && err.message ? err.message : 'Unable to connect to Apps Script backend.',
+          },
+        };
+        render();
+      })
+      .getInitialPortalState();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', bootstrapPortal);
+  } else {
+    bootstrapPortal();
+  }
+</script>
